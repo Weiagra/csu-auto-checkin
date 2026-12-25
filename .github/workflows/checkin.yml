@@ -1,7 +1,7 @@
 name: 智慧学工自动打卡
 
 on:
-  # GitHub Actions 使用 UTC；每天 12:13 UTC（北京时间 20:13）启动随机等待。
+  # UTC：每天北京时间 20:07、20:27、20:47 提供启动机会。
   schedule:
     - cron: "7,27,47 12 * * *"
   workflow_dispatch:
@@ -9,10 +9,14 @@ on:
 permissions:
   contents: read
 
+concurrency:
+  group: csu-checkin
+  cancel-in-progress: false
+
 jobs:
   checkin:
     runs-on: ubuntu-latest
-    timeout-minutes: 180
+    timeout-minutes: 90
     steps:
       - name: 检出代码
         uses: actions/checkout@v4
@@ -45,20 +49,7 @@ jobs:
           path: .checkin-center.json
           key: ${{ steps.center-key.outputs.key }}
 
-      - name: 随机选择执行时间
-        if: github.event_name == 'schedule'
-        run: |
-          # 20:13 北京时间对应 12:13 UTC；随机等待 0—137 分钟，最晚约 22:30 执行。
-          WAIT_SECONDS=0
-          echo "随机等待 ${WAIT_SECONDS} 秒后执行（北京时间 20:13—22:30 内）"
-          echo "随机等待：$((WAIT_SECONDS / 60)) 分钟 $((WAIT_SECONDS % 60)) 秒" >> "$GITHUB_STEP_SUMMARY"
-          sleep "$WAIT_SECONDS"
-
-      - name: 手动执行不等待
-        if: github.event_name == 'workflow_dispatch'
-        run: echo "手动执行，跳过随机等待"
-
-      - name: 执行打卡
+      - name: 持续重试直到成功或九点截止
         env:
           # 推荐提供账号密码：token 过期后脚本可以自动重新登录。
           CHECKIN_USERNAME: ${{ secrets.CHECKIN_USERNAME }}
@@ -73,10 +64,76 @@ jobs:
           CHECKIN_DKDZ: ${{ secrets.CHECKIN_DKDZ }}
           # 可选：百度地图 AK；不填写时请通过 CHECKIN_DKDZ 手动指定地点。
           CHECKIN_BAIDU_AK: ${{ secrets.CHECKIN_BAIDU_AK }}
-        run: python checkin.py
+        run: |
+          python -u - <<'PY'
+          from datetime import datetime
+          from zoneinfo import ZoneInfo
+          import subprocess
+          import sys
+          import time
+
+
+          def main():
+              zone = ZoneInfo("Asia/Shanghai")
+              now = datetime.now(zone)
+              start = now.replace(hour=20, minute=0, second=0, microsecond=0)
+              deadline = now.replace(hour=21, minute=0, second=0, microsecond=0)
+              if not start <= now < deadline:
+                  print("当前不在北京时间 20:00 至 21:00 内，本次不提交打卡。", flush=True)
+                  return 1
+
+              def remaining():
+                  return max(0.0, (deadline - datetime.now(zone)).total_seconds())
+
+              completed = (
+                  "✅ 打卡成功！地点：",
+                  "今日已打卡，跳过重复提交。",
+                  "当前处于免打卡生效期，无需打卡。",
+              )
+              attempt = 0
+              while remaining() > 0:
+                  attempt += 1
+                  print(f"\n第 {attempt} 次尝试，北京时间 {datetime.now(zone):%H:%M:%S}", flush=True)
+                  try:
+                      result = subprocess.run(
+                          [sys.executable, "-u", "checkin.py"],
+                          stdin=subprocess.DEVNULL,
+                          stdout=subprocess.PIPE,
+                          stderr=subprocess.STDOUT,
+                          text=True,
+                          encoding="utf-8",
+                          errors="replace",
+                          timeout=min(180.0, remaining()),
+                      )
+                      print(result.stdout, end="", flush=True)
+                      confirmed = any(
+                          line.strip().startswith(completed)
+                          for line in result.stdout.splitlines()
+                      )
+                      if result.returncode == 0 and confirmed:
+                          print("已确认成功或无需打卡，停止重试。", flush=True)
+                          return 0
+                  except subprocess.TimeoutExpired as exc:
+                      output = exc.output or b""
+                      if isinstance(output, bytes):
+                          output = output.decode("utf-8", errors="replace")
+                      print(output, end="", flush=True)
+                      print("本次请求超时，下次先重新查询是否已打卡。", flush=True)
+
+                  delay = min(120.0, remaining())
+                  if delay > 0:
+                      print(f"尚未确认成功，等待 {delay:.0f} 秒后重试。", flush=True)
+                      time.sleep(delay)
+
+              print("已到北京时间 21:00，仍未确认打卡成功，任务失败。", flush=True)
+              return 1
+
+
+          sys.exit(main())
+          PY
 
       - name: 保存判定中心
-        if: always()
+        if: always() && hashFiles('.checkin-center.json') != ''
         uses: actions/cache/save@v4
         with:
           path: .checkin-center.json
