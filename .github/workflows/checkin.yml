@@ -49,7 +49,7 @@ jobs:
         if: github.event_name == 'schedule'
         run: |
           # 20:13 北京时间对应 12:13 UTC；随机等待 0—137 分钟，最晚约 22:30 执行。
-          WAIT_SECONDS=$(shuf -i 0-8220 -n 1)
+          WAIT_SECONDS=$(shuf -i 0-1200 -n 1)
           echo "随机等待 ${WAIT_SECONDS} 秒后执行（北京时间 20:13—22:30 内）"
           echo "随机等待：$((WAIT_SECONDS / 60)) 分钟 $((WAIT_SECONDS % 60)) 秒" >> "$GITHUB_STEP_SUMMARY"
           sleep "$WAIT_SECONDS"
